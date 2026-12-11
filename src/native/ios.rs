@@ -30,6 +30,20 @@ use {
     },
 };
 
+#[cfg(ios_metal_presenter)]
+extern "C" {
+    fn mq_supports_presenter(window: ObjcId) -> i32;
+    fn mq_begin_frame(
+        view: &Object,
+        scale: f32,
+        fb: *mut u32,
+        width: *mut i32,
+        height: *mut i32,
+    ) -> i32;
+    fn mq_present_frame(view: &Object);
+    fn mq_current_gl_framebuffer() -> u32;
+}
+
 extern "C" {
     static UIApplicationLaunchOptionsURLKey: ObjcId;
 }
@@ -187,6 +201,8 @@ struct IosDisplay {
     view: ObjcId,
     // CADisplayLink for OpenGL, MTKView for Metal. Both implement setPaused:.
     frame_driver: ObjcId,
+    #[cfg(ios_metal_presenter)]
+    use_metal_presenter: bool,
     _textfield_dlg: ObjcId,
     textfield: ObjcId,
     ime_enabled: bool,
@@ -306,10 +322,18 @@ unsafe fn apply_frame_pacing(payload: &mut IosDisplay) {
     let supports_range: BOOL =
         msg_send![driver, respondsToSelector: sel!(setPreferredFrameRateRange:)];
     if payload.gfx_api == AppleGfxApi::OpenGl && supports_range == YES {
-        // Apple's high-motion range is 80..120 on ProMotion. A 60 FPS
-        // preference must also set the upper bound to 60.
+        let minimum = fps.min(80);
+        #[cfg(ios_metal_presenter)]
+        let minimum = if payload.use_metal_presenter
+            && requested == crate::FramePacing::Target(120)
+            && fps == 120
+        {
+            fps
+        } else {
+            minimum
+        };
         let range = CAFrameRateRange {
-            minimum: fps.min(80) as f32,
+            minimum: minimum as f32,
             maximum: fps as f32,
             preferred: fps as f32,
         };
@@ -344,7 +368,27 @@ extern "C" fn display_link_did_fire(view: &Object, _: Sel, link: ObjcId) {
                 *count += 1;
             }
         }
-        // GLKView binds its drawable, calls glkView:drawInRect: and presents.
+        #[cfg(ios_metal_presenter)]
+        if payload.use_metal_presenter {
+            let scale = f32::from_bits(REQUESTED_DRAWABLE_SCALE.load(Ordering::Relaxed));
+            let mut fb = 0;
+            let (mut width, mut height) = (0, 0);
+            match mq_begin_frame(view, scale, &mut fb, &mut width, &mut height) {
+                1 => {
+                    DRAWABLE_FRAMEBUFFER.with(|slot| slot.set(Some(fb)));
+                    draw_view(view, Some((width, height)));
+                    mq_present_frame(view);
+                    return;
+                }
+                0 => return, // Hidden view or all slots are still in flight.
+                _ => {
+                    payload.use_metal_presenter = false;
+                    payload.frame_pacing_applied = None;
+                    let () = msg_send![view, bindDrawable];
+                    DRAWABLE_FRAMEBUFFER.with(|slot| slot.set(Some(mq_current_gl_framebuffer())));
+                }
+            }
+        }
         let () = msg_send![view, display];
     }
 }
@@ -611,91 +655,97 @@ unsafe fn get_proc_address(name: *const u8) -> Option<unsafe extern "C" fn()> {
     Some(unsafe { std::mem::transmute_copy(&symbol) })
 }
 
+fn draw_view(this: &Object, shared_size: Option<(i32, i32)>) {
+    let payload = get_window_payload(this);
+    if payload.event_handler.is_none() {
+        payload.init_event_handler();
+    }
+
+    let main_screen: ObjcId = unsafe { msg_send![class!(UIScreen), mainScreen] };
+    let screen_rect: NSRect = unsafe { msg_send![payload.view, bounds] };
+    let high_dpi = native_display().lock().unwrap().high_dpi;
+
+    let content_scale: f64 = unsafe { msg_send![payload.view, contentScaleFactor] };
+    let layout_scale: f64 = if high_dpi {
+        unsafe { msg_send![main_screen, scale] }
+    } else {
+        payload.base_content_scale.unwrap_or(content_scale)
+    };
+    let screen_width = (screen_rect.size.width * layout_scale).round() as i32;
+    let screen_height = (screen_rect.size.height * layout_scale).round() as i32;
+    let scale = f64::from(f32::from_bits(
+        REQUESTED_DRAWABLE_SCALE.load(Ordering::Relaxed),
+    ));
+    let mut buffer = shared_size.filter(|size| *size != (screen_width, screen_height));
+    if shared_size.is_none()
+        && payload.gfx_api == AppleGfxApi::OpenGl
+        && (scale != 1.0 || payload.base_content_scale.is_some())
+    {
+        payload.base_content_scale = Some(layout_scale);
+        let shortest = screen_rect.size.width.min(screen_rect.size.height);
+        if shortest <= 0.0 {
+            return;
+        }
+        let desired = (layout_scale * scale).max(1.0 / shortest);
+        unsafe {
+            if (content_scale - desired).abs() > 0.00001 {
+                msg_send_![payload.view, setContentScaleFactor: desired];
+                msg_send_![payload.view, deleteDrawable];
+                msg_send_![payload.view, bindDrawable];
+            }
+            let w: isize = msg_send![payload.view, drawableWidth];
+            let h: isize = msg_send![payload.view, drawableHeight];
+            if w <= 0 || h <= 0 {
+                return;
+            }
+            buffer =
+                Some((w as i32, h as i32)).filter(|size| *size != (screen_width, screen_height));
+            // GLKit owns this FBO and can replace its name on resize or resume.
+            let mut fb = 0;
+            crate::gl::glGetIntegerv(crate::gl::GL_FRAMEBUFFER_BINDING, &mut fb);
+            DRAWABLE_FRAMEBUFFER.with(|slot| slot.set(Some(fb as u32)));
+        }
+    }
+    let resized = {
+        let mut d = native_display().lock().unwrap();
+        let resized = (d.screen_width, d.screen_height) != (screen_width, screen_height);
+        d.screen_width = screen_width;
+        d.screen_height = screen_height;
+        d.drawable_size = buffer;
+        resized
+    };
+    if resized {
+        send_message(Message::Resize {
+            width: screen_width,
+            height: screen_height,
+        });
+    }
+
+    if let Some(ref mut event_handler) = payload.event_handler {
+        event_handler.update();
+        event_handler.draw();
+        let mut display = native_display().lock().unwrap();
+        display.pending_touch_starts.clear();
+        display.pending_touch_events.clear();
+    }
+    // Apply policy changes published by this update before UIKit schedules
+    // the next display callback. GL-backed handler construction stays in
+    // this native draw callback, where GLK has made its context current.
+    unsafe { apply_frame_pacing(payload) };
+}
+
 pub fn define_glk_or_mtk_view_dlg(superclass: &Class) -> *const Class {
     let mut decl = ClassDecl::new("QuadViewDlg", superclass).unwrap();
 
-    fn draw_view(this: &Object) {
-        let payload = get_window_payload(this);
-        if payload.event_handler.is_none() {
-            payload.init_event_handler();
-        }
-
-        let main_screen: ObjcId = unsafe { msg_send![class!(UIScreen), mainScreen] };
-        let screen_rect: NSRect = unsafe { msg_send![payload.view, bounds] };
-        let high_dpi = native_display().lock().unwrap().high_dpi;
-
-        let content_scale: f64 = unsafe { msg_send![payload.view, contentScaleFactor] };
-        let layout_scale: f64 = if high_dpi {
-            unsafe { msg_send![main_screen, scale] }
-        } else {
-            payload.base_content_scale.unwrap_or(content_scale)
-        };
-        let screen_width = (screen_rect.size.width * layout_scale).round() as i32;
-        let screen_height = (screen_rect.size.height * layout_scale).round() as i32;
-        let scale = f64::from(f32::from_bits(
-            REQUESTED_DRAWABLE_SCALE.load(Ordering::Relaxed),
-        ));
-        let mut buffer = None;
-        if payload.gfx_api == AppleGfxApi::OpenGl
-            && (scale != 1.0 || payload.base_content_scale.is_some())
-        {
-            payload.base_content_scale = Some(layout_scale);
-            let shortest = screen_rect.size.width.min(screen_rect.size.height);
-            if shortest <= 0.0 {
-                return;
-            }
-            let desired = (layout_scale * scale).max(1.0 / shortest);
-            unsafe {
-                if (content_scale - desired).abs() > 0.00001 {
-                    msg_send_![payload.view, setContentScaleFactor: desired];
-                    msg_send_![payload.view, deleteDrawable];
-                    msg_send_![payload.view, bindDrawable];
-                }
-                let w: isize = msg_send![payload.view, drawableWidth];
-                let h: isize = msg_send![payload.view, drawableHeight];
-                if w <= 0 || h <= 0 {
-                    return;
-                }
-                buffer = Some((w as i32, h as i32))
-                    .filter(|size| *size != (screen_width, screen_height));
-                // GLKit owns this FBO and can replace its name on resize or resume.
-                let mut fb = 0;
-                crate::gl::glGetIntegerv(crate::gl::GL_FRAMEBUFFER_BINDING, &mut fb);
-                DRAWABLE_FRAMEBUFFER.with(|slot| slot.set(Some(fb as u32)));
-            }
-        }
-        let resized = {
-            let mut d = native_display().lock().unwrap();
-            let resized = (d.screen_width, d.screen_height) != (screen_width, screen_height);
-            d.screen_width = screen_width;
-            d.screen_height = screen_height;
-            d.drawable_size = buffer;
-            resized
-        };
-        if resized {
-            send_message(Message::Resize {
-                width: screen_width,
-                height: screen_height,
-            });
-        }
-
-        if let Some(ref mut event_handler) = payload.event_handler {
-            event_handler.update();
-            event_handler.draw();
-            let mut display = native_display().lock().unwrap();
-            display.pending_touch_starts.clear();
-            display.pending_touch_events.clear();
-        }
-        // Apply policy changes published by this update before UIKit schedules
-        // the next display callback. GL-backed handler construction stays in
-        // this native draw callback, where GLK has made its context current.
-        unsafe { apply_frame_pacing(payload) };
-    }
     extern "C" fn draw_in_rect(this: &Object, _: Sel, _: ObjcId, _: NSRect) {
-        draw_view(this);
+        #[cfg(ios_metal_presenter)]
+        if get_window_payload(this).use_metal_presenter {
+            return;
+        }
+        draw_view(this, None);
     }
     extern "C" fn draw_in_mtk_view(this: &Object, _: Sel, _: ObjcId) {
-        draw_view(this);
+        draw_view(this, None);
     }
 
     unsafe {
@@ -1011,6 +1061,9 @@ unsafe fn initialize_ios_display(window_obj: ObjcId, screen_rect: NSRect) -> boo
     let payload = Box::new(IosDisplay {
         view: view.view,
         frame_driver,
+        #[cfg(ios_metal_presenter)]
+        use_metal_presenter: conf.platform.apple_gfx_api == AppleGfxApi::OpenGl
+            && mq_supports_presenter(window_obj) != 0,
         textfield,
         ime_enabled: false,
         _textfield_dlg: textfield_dlg,
