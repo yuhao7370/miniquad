@@ -121,7 +121,8 @@
 static char presenterKey;
 
 int mq_supports_presenter(UIWindow *window) {
-    if (@available(iOS 15.0, *)) {
+    if ([NSProcessInfo.processInfo
+            isOperatingSystemAtLeastVersion:(NSOperatingSystemVersion){15, 0, 0}]) {
         return UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPhone &&
                window.screen.maximumFramesPerSecond > 60 &&
                [[NSBundle.mainBundle
