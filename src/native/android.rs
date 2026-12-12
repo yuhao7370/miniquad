@@ -1083,32 +1083,77 @@ extern "C" {
     ) -> *mut ndk_sys::AAssetManager;
 }
 
-pub(crate) unsafe fn load_asset(filepath: *const ::core::ffi::c_char, out: *mut android_asset) {
+pub(crate) unsafe fn load_asset(filepath: &std::ffi::CStr) -> Option<Vec<u8>> {
     let env = attach_jni_env();
-
-    let get_method_id = (**env).GetMethodID.unwrap();
-    let get_object_class = (**env).GetObjectClass.unwrap();
-    let call_object_method = (**env).CallObjectMethod.unwrap();
-
-    let mid = (get_method_id)(
+    let jni = &**env;
+    if ACTIVITY.is_null() || jni.ExceptionCheck.unwrap()(env) != 0 {
+        return None;
+    }
+    let class = jni.GetObjectClass.unwrap()(env, ACTIVITY);
+    if class.is_null() {
+        jni.ExceptionClear.unwrap()(env);
+        return None;
+    }
+    let mid = jni.GetMethodID.unwrap()(
         env,
-        get_object_class(env, ACTIVITY),
+        class,
         b"getAssets\0".as_ptr() as _,
         b"()Landroid/content/res/AssetManager;\0".as_ptr() as _,
     );
-    let asset_manager = (call_object_method)(env, ACTIVITY, mid);
+    jni.DeleteLocalRef.unwrap()(env, class);
+    if mid.is_null() {
+        jni.ExceptionClear.unwrap()(env);
+        return None;
+    }
+    let asset_manager = jni.CallObjectMethod.unwrap()(env, ACTIVITY, mid);
+    if jni.ExceptionCheck.unwrap()(env) != 0 || asset_manager.is_null() {
+        jni.ExceptionClear.unwrap()(env);
+        return None;
+    }
+    // The native manager borrows the Java object. Keep the local reference
+    // alive through AAsset_close, including on allocation and read failures.
     let mgr = AAssetManager_fromJava(env, asset_manager);
-    let asset = ndk_sys::AAssetManager_open(mgr, filepath, ndk_sys::AASSET_MODE_BUFFER as _);
-    if asset.is_null() {
-        return;
-    }
-    let length = ndk_sys::AAsset_getLength64(asset);
-    // TODO: memory leak right here! this buffer would never freed
-    let buffer = libc::malloc(length as _);
-    if ndk_sys::AAsset_read(asset, buffer, length as _) > 0 {
-        ndk_sys::AAsset_close(asset);
+    let result = if mgr.is_null() || jni.ExceptionCheck.unwrap()(env) != 0 {
+        jni.ExceptionClear.unwrap()(env);
+        None
+    } else {
+        let asset = ndk_sys::AAssetManager_open(
+            mgr,
+            filepath.as_ptr(),
+            ndk_sys::AASSET_MODE_STREAMING as _,
+        );
+        if asset.is_null() {
+            None
+        } else {
+            let bytes = read_asset(asset);
+            ndk_sys::AAsset_close(asset);
+            bytes
+        }
+    };
+    jni.DeleteLocalRef.unwrap()(env, asset_manager);
+    result
+}
 
-        (*out).content_length = length as _;
-        (*out).content = buffer as _;
+unsafe fn read_asset(asset: *mut ndk_sys::AAsset) -> Option<Vec<u8>> {
+    use std::convert::TryFrom;
+
+    let length = usize::try_from(ndk_sys::AAsset_getLength64(asset)).ok()?;
+    let mut bytes = Vec::<u8>::new();
+    bytes.try_reserve_exact(length).ok()?;
+    while bytes.len() < length {
+        // AAsset_read returns an int and can complete only part of the request.
+        let count = (length - bytes.len()).min(i32::MAX as usize);
+        let read = ndk_sys::AAsset_read(
+            asset,
+            bytes.spare_capacity_mut().as_mut_ptr().cast(),
+            count as _,
+        );
+        if read <= 0 || read as usize > count {
+            return None;
+        }
+        // SAFETY: at least count bytes were reserved above. Only the prefix
+        // just initialized by the NDK is exposed to the caller.
+        bytes.set_len(bytes.len() + read as usize);
     }
+    Some(bytes)
 }
