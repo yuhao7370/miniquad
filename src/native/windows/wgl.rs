@@ -374,7 +374,7 @@ impl Wgl {
         pixel_format
     }
 
-    pub(crate) unsafe fn set_swap_interval(&self, interval: i32) -> bool {
+    unsafe fn set_swap_interval(&self, interval: i32) -> bool {
         if !self.ext_swap_control {
             return false;
         }
@@ -387,7 +387,6 @@ impl Wgl {
         &mut self,
         display: &mut WindowsDisplay,
         sample_count: i32,
-        swap_interval: i32,
     ) -> HGLRC {
         let pixel_format = self.wgl_find_pixel_format(display, sample_count);
         if 0 == pixel_format {
@@ -468,7 +467,10 @@ impl Wgl {
             }
         }
         (display.libopengl32.wglMakeCurrent)(display.dc, gl_ctx);
-        self.set_swap_interval(swap_interval);
+        // Both software pacing and unlimited mode need non-blocking swaps.
+        if !self.set_swap_interval(0) {
+            eprintln!("[frame-pacing] Windows could not disable WGL vsync");
+        }
 
         gl_ctx
     }
